@@ -1,3 +1,5 @@
+@ -1,1394 +1,1284 @@
+
 import argparse
 import getpass
 import hashlib
@@ -246,6 +248,7 @@ class GestorAutenticacion:
         self.base_datos = base_datos
         self._autenticado = False
         self._usuario: str | None = None
+        self._cambio_contrasena_requerido = False
         self._inicializar_usuarios()
 
     @property
@@ -284,6 +287,32 @@ class GestorAutenticacion:
         try:
             with self.base_datos.conectar() as conexion:
                 with conexion.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT ID_USUARIO FROM USUARIOS "
+                        "WHERE NOMBRE_USUARIO = :usuario",
+                        usuario="admin",
+                    )
+                    administrador = cursor.fetchone()
+                    if not administrador:
+                        password_inicial = cargar_entorno().get(
+                            "ECOTECH_ADMIN_PASSWORD", ""
+                        )
+                        if not password_inicial:
+                            return
+                        salt_hex, hash_hex = self._derivar_clave(password_inicial)
+                        cursor.execute(
+                            """
+                            INSERT INTO USUARIOS
+                                (NOMBRE_USUARIO, PASSWORD_SALT, PASSWORD_HASH,
+                                 HASH_ITERATIONS, PASSWORD_CHANGE_REQUIRED)
+                            VALUES (:usuario, :salt, :hash, :iteraciones, 1)
+                            """,
+                            usuario="admin",
+                            salt=salt_hex,
+                            hash=hash_hex,
+                            iteraciones=PBKDF2_ITERATIONS,
+                        )
+                conexion.commit()
                     cursor.execute("SELECT COUNT(*) FROM USUARIOS")
                     cantidad = int(cursor.fetchone()[0])
         except oracledb.DatabaseError as exc:
@@ -340,31 +369,123 @@ class GestorAutenticacion:
         while intentos < max_intentos:
             usuario = input("Usuario: ").strip()
             password = getpass.getpass("Contraseña: ")
+            try:
+                if self.autenticar(usuario, password):
+                    if self._cambio_contrasena_requerido:
+                        print("Por seguridad, debes cambiar tu contraseña antes de continuar.")
+                        if not self.cambiar_contrasena(password):
+                            self._autenticado = False
+                            self._usuario = None
+                            return False
+                    print(f"Sesión iniciada correctamente. Bienvenido/a, {usuario}.")
+                    return True
+            except ErrorBaseDatos:
+                print("Error interno al verificar credenciales.")
+                return False
 
+            print(f"Intento {intentos + 1}/{max_intentos}: Credenciales incorrectas.")
+            intentos += 1
+
+        self._autenticado = False
+        self._usuario = None
+        print("Acceso bloqueado por superar el límite de intentos.")
+        return False
+
+    @property
+    def cambio_contrasena_requerido(self) -> bool:
+        return self._cambio_contrasena_requerido
+
+    def autenticar(self, usuario: str, password: str) -> bool:
+        self._autenticado = False
+        self._usuario = None
+        self._cambio_contrasena_requerido = False
+        usuario = usuario.strip()
+        if (
+            not usuario
+            or not password
+            or not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", usuario)
+        ):
+            return False
+
+        try:
+            with self.base_datos.conectar() as conexion:
+                with conexion.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS,
+                               PASSWORD_CHANGE_REQUIRED
+                        FROM USUARIOS
+                        WHERE NOMBRE_USUARIO = :usuario
+                        """,
+                        usuario=usuario,
+                    )
+                    registro = cursor.fetchone()
+        except oracledb.DatabaseError as exc:
+            registrar_error("Autenticar usuario en Oracle", exc)
+            raise ErrorBaseDatos(
+                "No fue posible verificar las credenciales en Oracle."
+            ) from exc
+
+        if not registro:
+            return False
+        try:
+            iteraciones = int(registro[2])
+            _, hash_ingresado = self._derivar_clave(
+                password,
+                registro[0],
+                iteraciones,
+            )
+        except (TypeError, ValueError) as exc:
+            registrar_error("Validar credenciales almacenadas", exc)
+            raise ErrorBaseDatos(
+                "Las credenciales almacenadas no tienen un formato válido."
+            ) from exc
             if not usuario or not password:
                 print(f"Intento {intentos + 1}/{max_intentos}: El usuario y la contraseña no pueden estar vacíos.")
                 intentos += 1
                 continue
 
+        if not secrets.compare_digest(registro[1], hash_ingresado):
+            return False
             if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", usuario):
                 print(f"Intento {intentos + 1}/{max_intentos}: Formato de usuario inválido.")
                 intentos += 1
                 continue
 
+        if iteraciones < PBKDF2_ITERATIONS:
+            salt_hex, hash_actualizado = self._derivar_clave(password)
             try:
                 with self.base_datos.conectar() as conexion:
                     with conexion.cursor() as cursor:
                         cursor.execute(
                             """
+                            UPDATE USUARIOS
+                            SET PASSWORD_SALT = :salt,
+                                PASSWORD_HASH = :hash,
+                                HASH_ITERATIONS = :iteraciones
                             SELECT PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS,
                                    PASSWORD_CHANGE_REQUIRED
                             FROM USUARIOS
                             WHERE NOMBRE_USUARIO = :usuario
                             """,
+                            salt=salt_hex,
+                            hash=hash_actualizado,
+                            iteraciones=PBKDF2_ITERATIONS,
                             usuario=usuario,
                         )
+                    conexion.commit()
+            except oracledb.DatabaseError as exc:
+                registrar_error("Actualizar protección de contraseña", exc)
+                raise ErrorBaseDatos(
+                    "No fue posible actualizar la protección de la contraseña."
+                ) from exc
+
+        self._autenticado = True
+        self._usuario = usuario
+        self._cambio_contrasena_requerido = bool(int(registro[3]))
+        return True
                         registro = cursor.fetchone()
-            except oracledb.DatabaseError:
+                    except oracledb.DatabaseError:
                 print("Error interno al verificar credenciales.")
                 return False
 
@@ -424,11 +545,35 @@ class GestorAutenticacion:
         actual = contrasena_actual or getpass.getpass("Contraseña actual: ")
         nueva = getpass.getpass("Nueva contraseña (mínimo 12 caracteres, mayúscula, minúscula, número y símbolo): ")
         confirmacion = getpass.getpass("Repita la nueva contraseña: ")
+        try:
+            self.cambiar_contrasena_con_valores(actual, nueva, confirmacion)
+        except (ErrorAutenticacion, ErrorBaseDatos, ValueError) as exc:
+            print(exc)
+            return False
+        print("Contraseña actualizada correctamente.")
+        return True
+
+    def cambiar_contrasena_con_valores(
+        self,
+        actual: str,
+        nueva: str,
+        confirmacion: str,
+    ) -> None:
+        if not self.esta_autenticado or self._usuario is None:
+            raise ErrorAutenticacion(
+                "Debe iniciar sesión para cambiar la contraseña."
+            )
         if (
+            not actual
+            or nueva == actual
             nueva == actual
             or nueva != confirmacion
             or not self._password_cumple_requisitos(nueva)
         ):
+            raise ValueError(
+                "La nueva contraseña debe coincidir y cumplir los requisitos "
+                "de seguridad; no puede ser igual a la anterior."
+            )
             print("La nueva contraseña no coincide o no cumple los requisitos de seguridad.")
             return False
 
@@ -445,6 +590,9 @@ class GestorAutenticacion:
                     )
                     registro = cursor.fetchone()
                     if not registro:
+                        raise ErrorBaseDatos(
+                            "No se encontró el usuario autenticado en Oracle."
+                        )
                         print("No se encontró el usuario autenticado en Oracle.")
                         return False
                     _, hash_actual = self._derivar_clave(
@@ -453,6 +601,7 @@ class GestorAutenticacion:
                         int(registro[2]),
                     )
                     if not secrets.compare_digest(registro[1], hash_actual):
+                        raise ValueError("La contraseña actual es incorrecta.")
                         print("La contraseña actual es incorrecta.")
                         return False
                     salt_nuevo, hash_nuevo = self._derivar_clave(nueva)
@@ -471,6 +620,14 @@ class GestorAutenticacion:
                         usuario=self._usuario,
                     )
                 conexion.commit()
+            self._cambio_contrasena_requerido = False
+        except (oracledb.DatabaseError, ValueError) as exc:
+            if isinstance(exc, ValueError):
+                raise
+            registrar_error("Cambiar contraseña en Oracle", exc)
+            raise ErrorBaseDatos(
+                "No fue posible actualizar la contraseña en Oracle."
+            ) from exc
             print("Contraseña actualizada correctamente.")
             return True
         except (oracledb.DatabaseError, ValueError):
@@ -670,6 +827,11 @@ class ServicioEcoTech:
         self._http = cliente_http
         self._base_datos = base_datos
         self._archivo_registros = archivo_registros
+        self._ultimo_error: str | None = None
+
+    @property
+    def ultimo_error(self) -> str | None:
+        return self._ultimo_error
 
     def registrar_accion(self, accion: str) -> None:
         usuario = self._http._auth.usuario_actual
@@ -774,6 +936,7 @@ class ServicioEcoTech:
         return "Condición variable", "Verificar condiciones locales antes de ejecutar"
 
     def consultar_clima_proyecto(self, proyecto: str, ciudad: str) -> dict | None:
+        self._ultimo_error = None
         try:
             proyecto_valido = ValidadorEntradas.validar_proyecto(proyecto)
             partes_ubicacion = [parte.strip() for parte in ciudad.split(",")]
@@ -917,14 +1080,18 @@ class ServicioEcoTech:
             print(f" - Hora del dato climático: {registro['hora_clima']}")
             print(f" - Planificación: {registro['recomendacion_operativa']}")
 
+            if not self._guardar_registro(registro):
+                return None
             self._guardar_registro(registro)
             return registro
 
         except (ValueError, PermissionError, ErrorConexionAPI, ErrorRespuestaHTTP, ErrorDatosAPI) as err:
+            self._ultimo_error = str(err)
             print(f"Aviso en consulta climática: {err}")
             return None
 
     def calcular_pago_internacional(self, monto: float | str, moneda_origen: str, moneda_destino: str) -> dict | None:
+        self._ultimo_error = None
         try:
             monto_valido = ValidadorEntradas.validar_monto(monto)
             origen_valido = ValidadorEntradas.validar_moneda(moneda_origen)
@@ -976,13 +1143,19 @@ class ServicioEcoTech:
                 f"(Tasa: {registro['tasa_cambio']})"
             )
 
+            if not self._guardar_registro(registro):
+                return None
             self._guardar_registro(registro)
             return registro
 
         except (ValueError, PermissionError, ErrorConexionAPI, ErrorRespuestaHTTP, ErrorDatosAPI) as err:
+            self._ultimo_error = str(err)
             print(f"Aviso en cálculo de pago: {err}")
             return None
 
+    def _guardar_registro(self, registro: dict) -> bool:
+        historial_guardado = False
+        oracle_guardado = False
     def _guardar_registro(self, registro: dict) -> None:
         try:
             historial = []
@@ -995,8 +1168,10 @@ class ServicioEcoTech:
             historial.append(registro)
             with open(self._archivo_registros, "w", encoding="utf-8") as archivo:
                 json.dump(historial, archivo, indent=4, ensure_ascii=False)
+            historial_guardado = True
             print(f"Consulta guardada en '{self._archivo_registros}'.")
         except (OSError, json.JSONDecodeError, ValueError) as exc:
+            self._ultimo_error = "No se pudo guardar la consulta en el historial local."
             print(f"No fue posible guardar la consulta en '{self._archivo_registros}': {exc}")
             registrar_error("Guardar historial JSON", exc)
             print("No fue posible guardar la consulta en el historial JSON.")
@@ -1051,11 +1226,20 @@ class ServicioEcoTech:
                             total=registro["total_a_pagar"],
                         )
                 conexion.commit()
+            oracle_guardado = True
             print("Registros guardados correctamente en Oracle.")
         except oracledb.DatabaseError as exc:
+            self._ultimo_error = "No se pudo guardar la consulta en Oracle."
             print(f"No fue posible guardar la consulta en Oracle: {exc}")
             registrar_error("Guardar registro en Oracle", exc)
             print("No fue posible guardar la consulta en Oracle.")
+        if historial_guardado and oracle_guardado:
+            return True
+        if historial_guardado and not oracle_guardado:
+            self._ultimo_error = "Consulta guardada localmente, pero no en Oracle."
+        elif oracle_guardado and not historial_guardado:
+            self._ultimo_error = "Consulta guardada en Oracle, pero no en el historial local."
+        return False
 
 
 def _formatear_resumen_registro(item: dict) -> str:
@@ -1280,5 +1464,19 @@ if __name__ == "__main__":
         action="store_true",
         help="Abre el menú de opciones de EcoTech en la terminal.",
     )
+    parser.add_argument(
+        "--flet",
+        action="store_true",
+        help="Abre la interfaz gráfica de EcoTech con Flet.",
+    )
+    argumentos = parser.parse_args()
+    if argumentos.flet:
+        import flet as ft
+
+        from interfaz_flet import main as interfaz_flet
+
+        ft.run(interfaz_flet)
+    else:
+        menu_terminal()
     parser.parse_args()
     menu_terminal()
