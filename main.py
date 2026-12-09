@@ -1,4 +1,3 @@
-import argparse
 import getpass
 import hashlib
 import json
@@ -52,21 +51,24 @@ def registrar_error(contexto: str, exc: Exception) -> None:
 def cargar_entorno(ruta_env: str = ".env") -> dict[str, str]:
     """Carga variables de configuración desde .env sin hardcodear secretos en el código."""
     variables: dict[str, str] = {}
-    if os.path.exists(ruta_env):
-        try:
-            with open(ruta_env, "r", encoding="utf-8") as archivo:
-                for linea in archivo:
-                    limpia = linea.strip()
-                    if not limpia or limpia.startswith("#") or "=" not in limpia:
-                        continue
-                    clave, valor = limpia.split("=", 1)
-                    clave = clave.strip()
-                    valor = valor.strip().strip('"').strip("'")
-                    if clave:
-                        variables[clave] = valor
-        except OSError as exc:
-            raise RuntimeError(f"No se pudo leer el archivo de configuración '{ruta_env}'.") from exc
-    variables.update(os.environ)
+    if not os.path.exists(ruta_env):
+        return variables
+    try:
+        with open(ruta_env, "r", encoding="utf-8") as archivo:
+            for linea in archivo:
+                limpia = linea.strip()
+                if not limpia or limpia.startswith("#") or "=" not in limpia:
+                    continue
+                clave, valor = limpia.split("=", 1)
+                clave = clave.strip()
+                valor = valor.strip().strip('"').strip("'")
+                if clave:
+                    variables[clave] = valor
+    except OSError as exc:
+        raise RuntimeError(f"No se pudo leer el archivo de configuración '{ruta_env}'.") from exc
+        raise ErrorConfiguracion(
+            f"No se pudo leer el archivo de configuración '{ruta_env}'."
+        ) from exc
     return variables
 
 
@@ -246,7 +248,6 @@ class GestorAutenticacion:
         self.base_datos = base_datos
         self._autenticado = False
         self._usuario: str | None = None
-        self._cambio_contrasena_requerido = False
         self._inicializar_usuarios()
 
     @property
@@ -286,80 +287,60 @@ class GestorAutenticacion:
             with self.base_datos.conectar() as conexion:
                 with conexion.cursor() as cursor:
                     cursor.execute(
-                        "SELECT ID_USUARIO FROM USUARIOS "
-                        "WHERE NOMBRE_USUARIO = :usuario",
-                        usuario="admin",
+                        "SELECT COUNT(*) FROM USUARIOS"
                     )
-                    administrador = cursor.fetchone()
-                    if not administrador:
-                        password_inicial = cargar_entorno().get(
-                            "ECOTECH_ADMIN_PASSWORD", ""
-                        )
-                        if not password_inicial:
-                            return
-                        salt_hex, hash_hex = self._derivar_clave(password_inicial)
-                        cursor.execute(
-                            """
-                            INSERT INTO USUARIOS
-                                (NOMBRE_USUARIO, PASSWORD_SALT, PASSWORD_HASH,
-                                 HASH_ITERATIONS, PASSWORD_CHANGE_REQUIRED)
-                            VALUES (:usuario, :salt, :hash, :iteraciones, 1)
-                            """,
-                            usuario="admin",
-                            salt=salt_hex,
-                            hash=hash_hex,
-                            iteraciones=PBKDF2_ITERATIONS,
-                        )
-                conexion.commit()
-                    cursor.execute("SELECT COUNT(*) FROM USUARIOS")
-                    cantidad = int(cursor.fetchone()[0])
+                    if cursor.fetchone()[0] > 0:
+                        return
         except oracledb.DatabaseError as exc:
+            raise RuntimeError(f"No fue posible preparar los usuarios en Oracle: {exc}") from exc
             raise ErrorBaseDatos(
                 "No fue posible preparar los usuarios en Oracle."
             ) from exc
 
-        if cantidad == 0:
-            print("No hay cuentas registradas. Use la opción 10 para crear una.")
+        print("\n=== CREACIÓN DEL PRIMER USUARIO ===")
+        while True:
+            usuario = input("Cree un usuario (3-20 letras, números o _): ").strip()
+            if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", usuario):
+                print("El usuario no cumple el formato solicitado.")
+                continue
+            password = getpass.getpass("Cree una contraseña (mínimo 12 caracteres, mayúscula, minúscula, número y símbolo): ")
+            confirmacion = getpass.getpass("Repita la contraseña: ")
+            if password != confirmacion:
+                print("Las contraseñas no coinciden.")
+                continue
+            if not self._password_cumple_requisitos(password):
+                print("La contraseña no cumple los requisitos de seguridad.")
+                continue
 
-    def registrar_usuario(
-        self,
-        usuario: str,
-        password: str,
-        confirmacion: str,
-    ) -> None:
-        usuario = usuario.strip()
-        if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", usuario):
-            raise ValueError("El usuario debe tener entre 3 y 20 letras, números o guiones bajos.")
-        if password != confirmacion:
-            raise ValueError("Las contraseñas no coinciden.")
-        if not self._password_cumple_requisitos(password):
-            raise ValueError(
-                "La contraseña requiere 12 caracteres, mayúscula, minúscula, "
-                "número y símbolo."
-            )
-        salt_hex, hash_hex = self._derivar_clave(password)
-        try:
-            with self.base_datos.conectar() as conexion:
-                with conexion.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        INSERT INTO USUARIOS
-                            (NOMBRE_USUARIO, PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS)
-                        VALUES (:usuario, :salt, :hash, :iteraciones)
-                        """,
-                        usuario=usuario,
-                        salt=salt_hex,
-                        hash=hash_hex,
-                        iteraciones=PBKDF2_ITERATIONS,
-                    )
+            salt_hex, hash_hex = self._derivar_clave(password)
+            try:
+                with self.base_datos.conectar() as conexion:
+                    with conexion.cursor() as cursor:
+                        cursor.execute(
+                            """
+                            INSERT INTO USUARIOS
+                                (NOMBRE_USUARIO, PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS)
+                            VALUES (:usuario, :salt, :hash, :iteraciones)
+                            """,
+                            usuario=usuario,
+                            salt=salt_hex,
+                            hash=hash_hex,
+                            iteraciones=PBKDF2_ITERATIONS,
+                        )
+                    conexion.commit()
                 conexion.commit()
-        except oracledb.IntegrityError as exc:
-            raise ValueError("Ese nombre de usuario ya está registrado.") from exc
-        except oracledb.DatabaseError as exc:
-            raise ErrorBaseDatos("No fue posible crear la cuenta en Oracle.") from exc
+                print("Primer usuario creado correctamente en Oracle.")
+                return
+            except oracledb.DatabaseError as exc:
+                raise RuntimeError(f"No fue posible crear el primer usuario en Oracle: {exc}") from exc
+        raise ErrorBaseDatos(
+         "No fue posible crear el primer usuario en Oracle."
+                ) from exc
 
     def iniciar_sesion(self, max_intentos: int = MAX_INTENTOS) -> bool:
-        print("\n=== ACCESO SEGURO - ECOTECH SOLUTIONS ===")
+       def iniciar_sesion(self, max_intentos: int = 3) -> bool:
+        def iniciar_sesion(self, max_intentos: int = MAX_INTENTOS) -> bool:
+         print("\n=== ACCESO SEGURO - ECOTECH SOLUTIONS ===")
         self._autenticado = False
         self._usuario = None
         intentos = 0
@@ -367,142 +348,31 @@ class GestorAutenticacion:
         while intentos < max_intentos:
             usuario = input("Usuario: ").strip()
             password = getpass.getpass("Contraseña: ")
-            try:
-                if self.autenticar(usuario, password):
-                    if self._cambio_contrasena_requerido:
-                        print("Por seguridad, debes cambiar tu contraseña antes de continuar.")
-                        if not self.cambiar_contrasena(password):
-                            self._autenticado = False
-                            self._usuario = None
-                            return False
-                    print(f"Sesión iniciada correctamente. Bienvenido/a, {usuario}.")
-                    return True
-            except ErrorBaseDatos:
-                print("Error interno al verificar credenciales.")
-                return False
 
-            print(f"Intento {intentos + 1}/{max_intentos}: Credenciales incorrectas.")
-            intentos += 1
-
-        self._autenticado = False
-        self._usuario = None
-        print("Acceso bloqueado por superar el límite de intentos.")
-        return False
-
-    @property
-    def cambio_contrasena_requerido(self) -> bool:
-        return self._cambio_contrasena_requerido
-
-    def autenticar(self, usuario: str, password: str) -> bool:
-        self._autenticado = False
-        self._usuario = None
-        self._cambio_contrasena_requerido = False
-        usuario = usuario.strip()
-        if (
-            not usuario
-            or not password
-            or not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", usuario)
-        ):
-            return False
-
-        try:
-            with self.base_datos.conectar() as conexion:
-                with conexion.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        SELECT PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS,
-                               PASSWORD_CHANGE_REQUIRED
-                        FROM USUARIOS
-                        WHERE NOMBRE_USUARIO = :usuario
-                        """,
-                        usuario=usuario,
-                    )
-                    registro = cursor.fetchone()
-        except oracledb.DatabaseError as exc:
-            registrar_error("Autenticar usuario en Oracle", exc)
-            raise ErrorBaseDatos(
-                "No fue posible verificar las credenciales en Oracle."
-            ) from exc
-
-        if not registro:
-            return False
-        try:
-            iteraciones = int(registro[2])
-            _, hash_ingresado = self._derivar_clave(
-                password,
-                registro[0],
-                iteraciones,
-            )
-        except (TypeError, ValueError) as exc:
-            registrar_error("Validar credenciales almacenadas", exc)
-            raise ErrorBaseDatos(
-                "Las credenciales almacenadas no tienen un formato válido."
-            ) from exc
             if not usuario or not password:
                 print(f"Intento {intentos + 1}/{max_intentos}: El usuario y la contraseña no pueden estar vacíos.")
                 intentos += 1
                 continue
 
-        if not secrets.compare_digest(registro[1], hash_ingresado):
-            return False
             if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", usuario):
                 print(f"Intento {intentos + 1}/{max_intentos}: Formato de usuario inválido.")
-               intentos += 1
-    continue
-        if iteraciones < PBKDF2_ITERATIONS:
-            salt_hex, hash_actualizado = self._derivar_clave(password)
+                intentos += 1
+                continue
+
             try:
                 with self.base_datos.conectar() as conexion:
                     with conexion.cursor() as cursor:
                         cursor.execute(
                             """
-                            UPDATE USUARIOS
-                            SET PASSWORD_SALT = :salt,
-                                PASSWORD_HASH = :hash,
-                                HASH_ITERATIONS = :iteraciones
                             SELECT PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS,
                                    PASSWORD_CHANGE_REQUIRED
                             FROM USUARIOS
                             WHERE NOMBRE_USUARIO = :usuario
                             """,
-                            salt=salt_hex,
-                            hash=hash_actualizado,
-                            iteraciones=PBKDF2_ITERATIONS,
                             usuario=usuario,
                         )
-                    conexion.commit()
-            except oracledb.DatabaseError as exc:
-                registrar_error("Actualizar protección de contraseña", exc)
-                raise ErrorBaseDatos(
-                    "No fue posible actualizar la protección de la contraseña."
-                ) from exc
-
-        self._autenticado = True
-        self._usuario = usuario
-        self._cambio_contrasena_requerido = bool(int(registro[3]))
-        return True
-    def autenticar(self, usuario, password):
-        """
-        Autentica a un usuario con su nombre de usuario y contraseña.
-        """
-        if not usuario or not password:
-            print("El usuario y la contraseña no pueden estar vacíos.")
-            return False
-
-        try:
-            with self.base_datos.conectar() as conexion:
-                with conexion.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        SELECT PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS,
-                               PASSWORD_CHANGE_REQUIRED
-                        FROM USUARIOS
-                        WHERE NOMBRE_USUARIO = :usuario
-                        """,
-                        usuario=usuario,
-                    )
-                    registro = cursor.fetchone()
-                    except oracledb.DatabaseError:
+                        registro = cursor.fetchone()
+            except oracledb.DatabaseError:
                 print("Error interno al verificar credenciales.")
                 return False
 
@@ -562,35 +432,11 @@ class GestorAutenticacion:
         actual = contrasena_actual or getpass.getpass("Contraseña actual: ")
         nueva = getpass.getpass("Nueva contraseña (mínimo 12 caracteres, mayúscula, minúscula, número y símbolo): ")
         confirmacion = getpass.getpass("Repita la nueva contraseña: ")
-        try:
-            self.cambiar_contrasena_con_valores(actual, nueva, confirmacion)
-        except (ErrorAutenticacion, ErrorBaseDatos, ValueError) as exc:
-            print(exc)
-            return False
-        print("Contraseña actualizada correctamente.")
-        return True
-
-    def cambiar_contrasena_con_valores(
-        self,
-        actual: str,
-        nueva: str,
-        confirmacion: str,
-    ) -> None:
-        if not self.esta_autenticado or self._usuario is None:
-            raise ErrorAutenticacion(
-                "Debe iniciar sesión para cambiar la contraseña."
-            )
         if (
-            not actual
-            or nueva == actual
             nueva == actual
             or nueva != confirmacion
             or not self._password_cumple_requisitos(nueva)
         ):
-            raise ValueError(
-                "La nueva contraseña debe coincidir y cumplir los requisitos "
-                "de seguridad; no puede ser igual a la anterior."
-            )
             print("La nueva contraseña no coincide o no cumple los requisitos de seguridad.")
             return False
 
@@ -607,9 +453,6 @@ class GestorAutenticacion:
                     )
                     registro = cursor.fetchone()
                     if not registro:
-                        raise ErrorBaseDatos(
-                            "No se encontró el usuario autenticado en Oracle."
-                        )
                         print("No se encontró el usuario autenticado en Oracle.")
                         return False
                     _, hash_actual = self._derivar_clave(
@@ -618,7 +461,6 @@ class GestorAutenticacion:
                         int(registro[2]),
                     )
                     if not secrets.compare_digest(registro[1], hash_actual):
-                        raise ValueError("La contraseña actual es incorrecta.")
                         print("La contraseña actual es incorrecta.")
                         return False
                     salt_nuevo, hash_nuevo = self._derivar_clave(nueva)
@@ -637,14 +479,6 @@ class GestorAutenticacion:
                         usuario=self._usuario,
                     )
                 conexion.commit()
-            self._cambio_contrasena_requerido = False
-        except (oracledb.DatabaseError, ValueError) as exc:
-            if isinstance(exc, ValueError):
-                raise
-            registrar_error("Cambiar contraseña en Oracle", exc)
-            raise ErrorBaseDatos(
-                "No fue posible actualizar la contraseña en Oracle."
-            ) from exc
             print("Contraseña actualizada correctamente.")
             return True
         except (oracledb.DatabaseError, ValueError):
@@ -844,11 +678,6 @@ class ServicioEcoTech:
         self._http = cliente_http
         self._base_datos = base_datos
         self._archivo_registros = archivo_registros
-        self._ultimo_error: str | None = None
-
-    @property
-    def ultimo_error(self) -> str | None:
-        return self._ultimo_error
 
     def registrar_accion(self, accion: str) -> None:
         usuario = self._http._auth.usuario_actual
@@ -953,7 +782,6 @@ class ServicioEcoTech:
         return "Condición variable", "Verificar condiciones locales antes de ejecutar"
 
     def consultar_clima_proyecto(self, proyecto: str, ciudad: str) -> dict | None:
-        self._ultimo_error = None
         try:
             proyecto_valido = ValidadorEntradas.validar_proyecto(proyecto)
             partes_ubicacion = [parte.strip() for parte in ciudad.split(",")]
@@ -1097,18 +925,14 @@ class ServicioEcoTech:
             print(f" - Hora del dato climático: {registro['hora_clima']}")
             print(f" - Planificación: {registro['recomendacion_operativa']}")
 
-            if not self._guardar_registro(registro):
-                return None
             self._guardar_registro(registro)
             return registro
 
         except (ValueError, PermissionError, ErrorConexionAPI, ErrorRespuestaHTTP, ErrorDatosAPI) as err:
-            self._ultimo_error = str(err)
             print(f"Aviso en consulta climática: {err}")
             return None
 
     def calcular_pago_internacional(self, monto: float | str, moneda_origen: str, moneda_destino: str) -> dict | None:
-        self._ultimo_error = None
         try:
             monto_valido = ValidadorEntradas.validar_monto(monto)
             origen_valido = ValidadorEntradas.validar_moneda(moneda_origen)
@@ -1160,19 +984,13 @@ class ServicioEcoTech:
                 f"(Tasa: {registro['tasa_cambio']})"
             )
 
-            if not self._guardar_registro(registro):
-                return None
             self._guardar_registro(registro)
             return registro
 
         except (ValueError, PermissionError, ErrorConexionAPI, ErrorRespuestaHTTP, ErrorDatosAPI) as err:
-            self._ultimo_error = str(err)
             print(f"Aviso en cálculo de pago: {err}")
             return None
 
-    def _guardar_registro(self, registro: dict) -> bool:
-        historial_guardado = False
-        oracle_guardado = False
     def _guardar_registro(self, registro: dict) -> None:
         try:
             historial = []
@@ -1185,10 +1003,8 @@ class ServicioEcoTech:
             historial.append(registro)
             with open(self._archivo_registros, "w", encoding="utf-8") as archivo:
                 json.dump(historial, archivo, indent=4, ensure_ascii=False)
-            historial_guardado = True
             print(f"Consulta guardada en '{self._archivo_registros}'.")
         except (OSError, json.JSONDecodeError, ValueError) as exc:
-            self._ultimo_error = "No se pudo guardar la consulta en el historial local."
             print(f"No fue posible guardar la consulta en '{self._archivo_registros}': {exc}")
             registrar_error("Guardar historial JSON", exc)
             print("No fue posible guardar la consulta en el historial JSON.")
@@ -1243,20 +1059,11 @@ class ServicioEcoTech:
                             total=registro["total_a_pagar"],
                         )
                 conexion.commit()
-            oracle_guardado = True
             print("Registros guardados correctamente en Oracle.")
         except oracledb.DatabaseError as exc:
-            self._ultimo_error = "No se pudo guardar la consulta en Oracle."
             print(f"No fue posible guardar la consulta en Oracle: {exc}")
             registrar_error("Guardar registro en Oracle", exc)
             print("No fue posible guardar la consulta en Oracle.")
-        if historial_guardado and oracle_guardado:
-            return True
-        if historial_guardado and not oracle_guardado:
-            self._ultimo_error = "Consulta guardada localmente, pero no en Oracle."
-        elif oracle_guardado and not historial_guardado:
-            self._ultimo_error = "Consulta guardada en Oracle, pero no en el historial local."
-        return False
 
 
 def _formatear_resumen_registro(item: dict) -> str:
@@ -1307,11 +1114,7 @@ def mostrar_historial(archivo: str) -> None:
         print("No fue posible leer el historial desde el archivo JSON.")
 
 
-def ejecutar_menu(
-    servicio: ServicioEcoTech,
-    opcion_inicial: str | None = None,
-    solo_una: bool = False,
-) -> None:
+def ejecutar_menu(servicio: ServicioEcoTech) -> None:
     while True:
         print("\n=== MENÚ ECOTECH SOLUTIONS ===")
         print("1. Consultar clima para planificación de proyecto (ciudad y país opcional)")
@@ -1323,11 +1126,7 @@ def ejecutar_menu(
         print("7. Registrar un proyecto nuevo y guardar su clima en Oracle")
         print("8. Salir")
 
-        if opcion_inicial is None:
-            opcion = input("Seleccione una opción: ").strip()
-        else:
-            opcion = opcion_inicial
-            opcion_inicial = None
+        opcion = input("Seleccione una opción: ").strip()
         acciones = {
             "1": "CONSULTAR_CLIMA",
             "2": "CALCULAR_PAGO",
@@ -1361,8 +1160,6 @@ def ejecutar_menu(
                 registros = servicio._base_datos.consultar_registros(usuario)
                 if not registros:
                     print("No se encontraron registros en Oracle para este usuario.")
-                    if solo_una:
-                        return
                     continue
                 print(f"\nSe encontraron {len(registros)} registro(s) en Oracle (máximo 10):")
                 for registro in registros:
@@ -1404,96 +1201,29 @@ def ejecutar_menu(
         else:
             print("Opción no válida. Intente nuevamente.")
 
-        if solo_una:
-            return
-
-def _crear_contexto_ecotech() -> tuple[GestorAutenticacion, ServicioEcoTech]:
-    config = ConfiguracionSegura()
-    base_datos = GestorBaseDatos(config)
-    base_datos.inicializar_esquema()
-    auth = GestorAutenticacion(base_datos)
-    cliente_http = ClienteHTTPSeguro(
-        auth,
-        api_key=config.api_key(),
-        timeout=10,
-        max_reintentos=2,
-    )
-    return auth, ServicioEcoTech(config, cliente_http, base_datos)
-
-
-def menu_terminal() -> None:
-    while True:
-        print("\n=== ECOTECH SOLUTIONS ===")
-        print("Opciones disponibles por terminal:")
-        print("1. Clima")
-        print("2. Pagos")
-        print("3. Registros Oracle")
-        print("4. Historial")
-        print("5. Cambiar contraseña")
-        print("6. Países/ciudades")
-        print("7. Registrar proyecto")
-        print("8. Salir")
-        print("9. Abrir app")
-        print("10. Crear cuenta")
-        try:
-            opcion = input("Elige una opción: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nSaliendo.")
-            return
-
-        if opcion == "8":
-            print("Saliendo de EcoTech Solutions.")
-            return
-
-        if opcion == "10":
-            try:
-                auth, _ = _crear_contexto_ecotech()
-                usuario = input("Usuario (3 a 20 caracteres): ").strip()
-                password = getpass.getpass("Contraseña segura: ")
-                confirmacion = getpass.getpass("Repita la contraseña: ")
-                auth.registrar_usuario(usuario, password, confirmacion)
-                print("Cuenta creada correctamente.")
-            except (ValueError, ErrorConfiguracion, ErrorBaseDatos, RuntimeError) as exc:
-                print(f"No se pudo crear la cuenta: {exc}")
-            continue
-
-        if opcion not in {"1", "2", "3", "4", "5", "6", "7", "9"}:
-            print("Opción no válida. Elige un número del 1 al 10.")
-            continue
-
-        try:
-            auth, servicio = _crear_contexto_ecotech()
-            if not auth.iniciar_sesion():
-                continue
-            if opcion == "9":
-                ejecutar_menu(servicio)
-            else:
-                ejecutar_menu(servicio, opcion_inicial=opcion, solo_una=True)
-        except (ErrorConfiguracion, ErrorBaseDatos, RuntimeError, ValueError) as exc:
-            print(f"No fue posible ejecutar la opción: {exc}")
-            registrar_error("Menú de terminal", exc)
-
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="EcoTech Solutions")
-    parser.add_argument(
-        "--terminal",
-        action="store_true",
-        help="Abre el menú de opciones de EcoTech en la terminal.",
-    )
-    parser.add_argument(
-        "--flet",
-        action="store_true",
-        help="Abre la interfaz gráfica de EcoTech con Flet.",
-    )
-    argumentos = parser.parse_args()
-    if argumentos.flet:
-        import flet as ft
+    try:
+        config = ConfiguracionSegura()
+        base_datos = GestorBaseDatos(config)
+        base_datos.inicializar_esquema()
+        auth = GestorAutenticacion(base_datos)
 
-        from interfaz_flet import main as interfaz_flet
-
-        ft.run(interfaz_flet)
-    else:
-        menu_terminal()
-    parser.parse_args()
-    menu_terminal()
+        if auth.iniciar_sesion():
+            cliente_http = ClienteHTTPSeguro(auth, api_key=config.api_key(), timeout=10, max_reintentos=2)
+            servicio = ServicioEcoTech(config, cliente_http, base_datos)
+            ejecutar_menu(servicio)
+    except ErrorConfiguracion as exc:
+        registrar_error("Inicio de la aplicación", exc)
+        print(f"No fue posible iniciar la aplicación: {exc}")
+        print(
+            "Revise el archivo .env y complete la configuración requerida. "
+            "No comparta sus credenciales."
+        )
+    except (RuntimeError, ValueError, oracledb.DatabaseError) as exc:
+        print(f"No fue posible conectar o preparar Oracle: {exc}")
+        registrar_error("Inicio de la aplicación", exc)
+        print(
+            "No fue posible iniciar la aplicación. Revise la configuración de Oracle "
+            "y el archivo ecotech_errores.log."
+        )
