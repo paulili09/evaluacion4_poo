@@ -1,0 +1,4 @@
+requests
+python_dotenv
+oracledb
+flet[all]
