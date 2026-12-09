@@ -1,5 +1,3 @@
-@ -1,1394 +1,1284 @@
-
 import argparse
 import getpass
 import hashlib
@@ -449,9 +447,8 @@ class GestorAutenticacion:
             return False
             if not re.fullmatch(r"[a-zA-Z0-9_]{3,20}", usuario):
                 print(f"Intento {intentos + 1}/{max_intentos}: Formato de usuario inválido.")
-                intentos += 1
-                continue
-
+               intentos += 1
+    continue
         if iteraciones < PBKDF2_ITERATIONS:
             salt_hex, hash_actualizado = self._derivar_clave(password)
             try:
@@ -484,7 +481,27 @@ class GestorAutenticacion:
         self._usuario = usuario
         self._cambio_contrasena_requerido = bool(int(registro[3]))
         return True
-                        registro = cursor.fetchone()
+    def autenticar(self, usuario, password):
+        """
+        Autentica a un usuario con su nombre de usuario y contraseña.
+        """
+        if not usuario or not password:
+            print("El usuario y la contraseña no pueden estar vacíos.")
+            return False
+
+        try:
+            with self.base_datos.conectar() as conexion:
+                with conexion.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT PASSWORD_SALT, PASSWORD_HASH, HASH_ITERATIONS,
+                               PASSWORD_CHANGE_REQUIRED
+                        FROM USUARIOS
+                        WHERE NOMBRE_USUARIO = :usuario
+                        """,
+                        usuario=usuario,
+                    )
+                    registro = cursor.fetchone()
                     except oracledb.DatabaseError:
                 print("Error interno al verificar credenciales.")
                 return False
