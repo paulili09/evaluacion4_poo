@@ -43,8 +43,7 @@ for clave, valor in os.environ.items():
 for clave in ("ORACLE_USER", "ORACLE_DSN"):
         if clave in datos:
             datos[clave] = datos[clave].strip()
-   
-    return datos
+return datos
 
 
 
