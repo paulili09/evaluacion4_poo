@@ -36,15 +36,14 @@ def configuracion():
 
 
 
-    for clave, valor in os.environ.items():
+for clave, valor in os.environ.items():
         if clave not in datos:
-            datos[clave] = valor
+          datos[clave] = valor
 
-
-    for clave in ("ORACLE_USER", "ORACLE_DSN"):
+for clave in ("ORACLE_USER", "ORACLE_DSN"):
         if clave in datos:
             datos[clave] = datos[clave].strip()
-
+   
     return datos
 
 
@@ -56,12 +55,12 @@ print(
     "ORACLE_USER" in os.environ
 )
 
-print(
+    print(
     "Contraseña desde entorno:",
     "ORACLE_PASSWORD" in os.environ
 )
 
-print(
+    print(
     "Servicio desde entorno:",
     "ORACLE_DSN" in os.environ
 )
@@ -69,21 +68,26 @@ print(
 
    # COMPROBAR CONFIGURACIÓN DE ORACLE
 
-cfg = configuracion()
+    cfg = configuracion()
 
-print("Usuario Oracle:", bool(cfg.get("ORACLE_USER")))
-print("Contraseña Oracle:", bool(cfg.get("ORACLE_PASSWORD")))
-print("Servicio Oracle:", bool(cfg.get("ORACLE_DSN")))
+    print("Usuario Oracle:", bool(cfg.get("ORACLE_USER")))
+    print("Contraseña Oracle:", bool(cfg.get("ORACLE_PASSWORD")))
+    print("Servicio Oracle:", bool(cfg.get("ORACLE_DSN")))
 
-class GestorBaseDatos:
-    def __init__(self):
-        cfg = configuracion()
-        faltan = [k for k in ('ORACLE_USER','ORACLE_PASSWORD','ORACLE_DSN') if not cfg.get(k)]
-        if faltan:
+    datos.update(os.environ)
+      return datos
+
+
+
+    class GestorBaseDatos:
+          def __init__(self):
+           cfg = configuracion()
+          faltan = [k for k in ('ORACLE_USER','ORACLE_PASSWORD','ORACLE_DSN') if not cfg.get(k)]
+          if faltan:
             raise ValueError('Faltan credenciales Oracle en main/.env: ' + ', '.join(faltan))
-        self._user, self._password, self._dsn = (cfg[k] for k in ('ORACLE_USER','ORACLE_PASSWORD','ORACLE_DSN'))
+          self._user, self._password, self._dsn = (cfg[k] for k in ('ORACLE_USER','ORACLE_PASSWORD','ORACLE_DSN'))
 
-    def conectar(self):
+def conectar(self):
         return oracledb.connect(user=self._user,password=self._password,dsn=self._dsn,tcp_connect_timeout=15)
 
     def comprobar(self):
@@ -117,15 +121,15 @@ class GestorBaseDatos:
                         if getattr(exc.args[0], 'code', None) != 955: raise
             cn.commit()
 
-    def registrar_accion(self, usuario, accion):
-        with self.conectar() as cn:
+        def registrar_accion(self, usuario, accion):
+           with self.conectar() as cn:
             with cn.cursor() as cur:
                 cur.execute('INSERT INTO ACCIONES_USUARIO (USUARIO,ACCION) VALUES (:u,:a)',u=usuario,a=accion[:40])
             cn.commit()
 
-    def consultar_registros(self, usuario, limite=10):
-        limite=max(1,min(int(limite),50))
-        with self.conectar() as cn:
+        def consultar_registros(self, usuario, limite=10):
+          limite=max(1,min(int(limite),50))
+          with self.conectar() as cn:
             with cn.cursor() as cur:
                 cur.execute('''SELECT ID,FECHA_CONSULTA,HORA_CLIMA,HORA_LOCAL,ZONA_HORARIA,TIPO,
                     PROYECTO,CIUDAD,TEMPERATURA_C,HUMEDAD_PCT,ESTADO_CLIMATICO,MONEDA_ORIGEN,
@@ -133,8 +137,8 @@ class GestorBaseDatos:
                     WHERE USUARIO=:u ORDER BY ID DESC''',u=usuario)
                 return cur.fetchmany(limite)
 
-    def guardar_registro(self, registro):
-        with self.conectar() as cn:
+        def guardar_registro(self, registro):
+          with self.conectar() as cn:
             with cn.cursor() as cur:
                 if registro['tipo']=='CLIMA_PROYECTO':
                     cur.execute('''INSERT INTO REGISTROS
