@@ -54,12 +54,12 @@ print(
     "ORACLE_USER" in os.environ
 )
 
-    print(
+print(
     "Contraseña desde entorno:",
     "ORACLE_PASSWORD" in os.environ
 )
 
-    print(
+print(
     "Servicio desde entorno:",
     "ORACLE_DSN" in os.environ
 )
@@ -67,14 +67,16 @@ print(
 
    # COMPROBAR CONFIGURACIÓN DE ORACLE
 
-    cfg = configuracion()
+cfg = configuracion()
 
-    print("Usuario Oracle:", bool(cfg.get("ORACLE_USER")))
-    print("Contraseña Oracle:", bool(cfg.get("ORACLE_PASSWORD")))
-    print("Servicio Oracle:", bool(cfg.get("ORACLE_DSN")))
+print("Usuario Oracle:", bool(cfg.get("ORACLE_USER")))
+print("Contraseña Oracle:", bool(cfg.get("ORACLE_PASSWORD")))
+print("Servicio Oracle:", bool(cfg.get("ORACLE_DSN")))
+
+    # COMPROBAR VARIABLES DE ORACLE
 
     datos.update(os.environ)
-      return datos
+    return datos
 
 
 
